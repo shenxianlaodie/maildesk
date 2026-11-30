@@ -22,16 +22,22 @@ function mergeOrders(primary,legacy){
  }
  return all.sort((a,b)=>(Date.parse(b.placed_at)||0)-(Date.parse(a.placed_at)||0));
 }
-function combinedOrders(store,primary,legacy,{sourceTimeoutMs=1500,clock=Date.now}={}){
+function combinedOrders(store,primary,legacy,{sourceTimeoutMs=3000,clock=Date.now}={}){
  const db=store.db;
  const {AsyncLocalStorage}=require('node:async_hooks'),context=new AsyncLocalStorage();
  db.exec('CREATE TABLE IF NOT EXISTS order_source_cache(id TEXT PRIMARY KEY,data TEXT NOT NULL)');
+ const cacheIndex=require('./order-cache-index.cjs');cacheIndex.install(db);
  const unavailable=e=>/^(ORDER_DATABASE_UNAVAILABLE|LEGACY_ORDER_DATABASE_UNAVAILABLE)$/.test(e.message)||['ECONNRESET','ECONNREFUSED','ETIMEDOUT','ENETUNREACH','EHOSTUNREACH','57P01','53300','57014'].includes(e.code)||/connection timeout|Connection terminated|timeout exceeded when trying to connect/i.test(e.message);
+ const trace=require('./order-search-trace.cjs');
  function guarded(source,{persisted=false}={}){let retryAt=0;return new Proxy(source,{get(target,name){const fn=target[name];if(typeof fn!=='function'||['close','refresh','saveNotes','link','rebuildLookup'].includes(name))return fn;return async(...args)=>{
-  const failed=()=>{context.getStore()?.push('unavailable');return persisted?cachedRead(name,args):name==='get'?null:[];};
-  if(clock()<retryAt)return failed();let timer;
-  try{return await Promise.race([Promise.resolve().then(()=>fn(...args)),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('ORDER_DATABASE_UNAVAILABLE')),sourceTimeoutMs);})]);}
-  catch(e){if(!unavailable(e))throw e;retryAt=clock()+15000;return failed();}finally{clearTimeout(timer);}
+  const failed=()=>{context.getStore()?.push('unavailable');const t=performance.now();try{const result=persisted?cachedRead(name,args):name==='get'?null:[];trace.record('fallback',{operation:name,source:persisted?'shoplazza':'legacy',ms:Math.round(performance.now()-t),rows:Array.isArray(result)?result.length:Number(!!result)});return result;}catch(e){trace.record('fallback',{operation:name,outcome:'error',code:trace.errorCode(e),ms:Math.round(performance.now()-t)});throw e;}};
+  const started=performance.now(),sourceName=persisted?'shoplazza':'legacy';
+  const stage=name==='search'&&!persisted?(args[1]?.exactOnly?'search_exact':'search_substring'):name;
+  const event=(outcome,extra={})=>trace.record('source',{source:sourceName,operation:stage,outcome,ms:Math.round(performance.now()-started),...extra});
+  if(clock()<retryAt){event('cooldown',{remainingMs:retryAt-clock()});return failed();}
+  let timer,timedOut=false;
+  try{const value=await Promise.race([Promise.resolve().then(()=>fn(...args)),new Promise((_,reject)=>{timer=setTimeout(()=>{timedOut=true;reject(Error('ORDER_DATABASE_UNAVAILABLE'));},sourceTimeoutMs);})]);event('ok');return value;}
+  catch(e){event(timedOut?'timeout':'error',{code:trace.errorCode(e),timeoutMs:sourceTimeoutMs,timerDelayMs:timedOut?Math.max(0,Math.round(performance.now()-started-sourceTimeoutMs)):0});if(!unavailable(e))throw e;retryAt=clock()+15000;return failed();}finally{clearTimeout(timer);}
  };}});}
  primary=guarded(primary,{persisted:true});legacy=guarded(legacy);
  function cached(id){const row=db.prepare('SELECT data FROM order_source_cache WHERE id=?').get(id);return row?JSON.parse(row.data):null;}
@@ -41,19 +47,17 @@ function combinedOrders(store,primary,legacy,{sourceTimeoutMs=1500,clock=Date.no
   let emails=[],ids=[];
   if(name==='forCustomer'){const c=db.prepare('SELECT email FROM customers WHERE id=?').get(args[0]);emails=c?[c.email]:[];ids=db.prepare('SELECT order_id FROM external_order_links WHERE customer_id=?').all(args[0]).map(r=>r.order_id);}
   if(name==='forEmails'){emails=args[0];ids=(args[1]||[]).map(id=>'pg:'+id);}
-  const normalized=new Set(emails.map(e=>String(e).toLowerCase()));
-  const query=String(args[0]||'').toLowerCase(),tokens=new Set((name==='findIdentifiers'?args[0]:[]).map(v=>v.toLowerCase()));
-  const results=[];for(const row of db.prepare('SELECT data FROM order_source_cache').iterate()){
-   const o=JSON.parse(row.data),terms=[o.order_number,o.provider_id,...o.emails||[],o.customer_email,...(o.shipments||[]).map(s=>s.tracking_number)].filter(Boolean).map(v=>String(v).toLowerCase());
-   const match=name==='forCustomer'||name==='forEmails'?ids.includes(o.id)||[o.customer_email,...o.emails||[]].some(e=>normalized.has(String(e).toLowerCase())):
-    name==='search'?terms.some(t=>t.includes(query)):name==='findIdentifiers'?terms.some(t=>tokens.has(t)):
-    args[0].some(k=>k.domain===o.shop_domain&&(k.provider===o.provider_id||k.number===String(o.order_number).toUpperCase()));
-   if(match)results.push(o);
-  }return results;
+  let candidates=[];
+  if(name==='forCustomer'||name==='forEmails')candidates=[...ids,...cacheIndex.lookup(db,'email',emails.map(e=>String(e).toLowerCase()))];
+  else if(name==='findIdentifiers')candidates=cacheIndex.lookup(db,'term',args[0].map(v=>v.toLowerCase()));
+  else if(name==='findByKeys')candidates=[...cacheIndex.lookup(db,'provider',args[0].map(k=>JSON.stringify([k.domain,k.provider]))),...cacheIndex.lookup(db,'number',args[0].map(k=>JSON.stringify([k.domain,k.number])))];
+  else candidates=db.prepare("SELECT DISTINCT order_id FROM order_cache_terms WHERE kind='term' AND instr(value,?)>0").all(String(args[0]||'').toLowerCase()).map(r=>r.order_id);
+  return [...new Set(candidates)].map(cached).filter(Boolean);
  }
+
  function remember(o){
   if(o.id.startsWith('pg:'))db.prepare('INSERT INTO order_source_cache VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data WHERE data<>excluded.data').run(o.id,JSON.stringify(o));
-  else {const row=db.prepare("SELECT id,data FROM order_source_cache WHERE json_extract(data,'$.shop_domain')=? AND json_extract(data,'$.provider_id')=? LIMIT 1").get(o.shop_domain,o.provider_id);if(row){o.aliases=[...new Set([...o.aliases,row.id])];o.id=row.id;}}
+  else {const cacheId=cacheIndex.lookup(db,'provider',[JSON.stringify([o.shop_domain,o.provider_id])])[0];const row=cacheId?{id:cacheId}:null;if(row){o.aliases=[...new Set([...o.aliases,row.id])];o.id=row.id;}}
   return o;
  }
 
@@ -94,7 +98,7 @@ function combinedOrders(store,primary,legacy,{sourceTimeoutMs=1500,clock=Date.no
  async function matchingCustomers(q,shopIds=null){if(shopIds)return customersFor((await searchAll(q)).filter(o=>shopIds.includes(o.shop_id)));const [p,orders]=await Promise.all([primary.matchingCustomers(q),searchAll(q)]);return [...new Set([...p,...customersFor(orders)])];}
  async function customersByOrderStatus(status,shopIds=null){if(!['shipped','waiting','unpaid'].includes(status))throw Error('INVALID_ORDER_STATUS');const emails=db.prepare('SELECT email FROM customers').all().map(c=>c.email),linked=links();const [p,l]=await Promise.all([primary.forEmails(emails,linked.filter(r=>r.order_id.startsWith('pg:')).map(r=>r.order_id.slice(3))),legacy.forEmails(emails,linked.filter(r=>r.order_id.startsWith('cw:')).map(r=>r.order_id))]);const all=await combine(p,l);return customersFor(all.filter(o=>(!shopIds||shopIds.includes(o.shop_id))&&!['closed','cancelled','canceled'].includes(o.order_status)&&(status==='shipped'?['shipped','partially_shipped','fulfilled','partially_fulfilled'].includes(o.fulfillment_status):status==='waiting'?o.financial_status==='paid'&&['waiting','initialled','unfulfilled'].includes(o.fulfillment_status):['waiting','pending','unpaid'].includes(o.financial_status))));}
  const service={rebuildLookup:()=>primary.rebuildLookup(),matchIdentifiers,refresh:(o,options)=>legacy.refresh(o,options),loadShops,get,forCustomer,search:async q=>(await searchAll(q)).slice(0,50),link,saveNotes,matchingCustomers,customersByOrderStatus,close:async()=>{await Promise.all([primary.close(),legacy.close()]);}};
- for(const name of ['get','forCustomer','search','matchIdentifiers','matchingCustomers','customersByOrderStatus','loadShops','link','saveNotes']){const fn=service[name];service[name]=(...args)=>context.run([],async()=>{const result=await fn(...args);if(Array.isArray(result)&&!result.length&&context.getStore().length)throw Error('ORDER_DATABASE_UNAVAILABLE');return result;});}
+ for(const name of ['get','forCustomer','search','matchIdentifiers','matchingCustomers','customersByOrderStatus','loadShops','link','saveNotes']){const fn=service[name];service[name]=(...args)=>trace.run(name,()=>context.run([],async()=>{const result=await fn(...args);if(Array.isArray(result)&&!result.length&&context.getStore().length)throw Error('ORDER_DATABASE_UNAVAILABLE');return result;}));}
  return service;
 }
 module.exports={combinedOrders,mergeOrders};

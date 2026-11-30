@@ -8,6 +8,9 @@ CREATE TABLE IF NOT EXISTS desk_customers(customer_id TEXT PRIMARY KEY REFERENCE
 CREATE TABLE IF NOT EXISTS desk_orders(order_id TEXT PRIMARY KEY REFERENCES orders(id),product TEXT NOT NULL DEFAULT '',variant TEXT NOT NULL DEFAULT '',quantity INTEGER NOT NULL DEFAULT 1,subtotal TEXT,shipping TEXT,recipient TEXT NOT NULL DEFAULT '',phone TEXT NOT NULL DEFAULT '',address TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS desk_tracking(order_id TEXT NOT NULL REFERENCES orders(id),at TEXT NOT NULL,status TEXT NOT NULL,location TEXT NOT NULL DEFAULT '',PRIMARY KEY(order_id,at,status));
 CREATE TABLE IF NOT EXISTS desk_translations(message_id TEXT PRIMARY KEY REFERENCES messages(id),text TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_assignment_messages_cover ON messages(customer_id,direction,sent_at,id,inbox_id,category,subcategory);
+CREATE INDEX IF NOT EXISTS idx_assignment_outgoing_cover ON outgoing(customer_id,status,parent_id,created_at,id);
+CREATE INDEX IF NOT EXISTS idx_assignment_work_owner ON customer_work(assignee_id,customer_id);
 CREATE INDEX IF NOT EXISTS idx_messages_stats ON messages(direction,sent_at);
 CREATE INDEX IF NOT EXISTS idx_outgoing_stats ON outgoing(status,created_at);
 CREATE INDEX IF NOT EXISTS idx_desk_outgoing_customer ON outgoing(customer_id);
@@ -32,20 +35,30 @@ function listConversations(store,params,remoteMatches=null,statusMatches=null,cu
  if(params.get('category')){where.push('EXISTS(SELECT 1 FROM messages m WHERE m.customer_id=c.id AND m.category=?)');args.push(params.get('category'));}
  const orderStatus=params.get('orderStatus');if(orderStatus){const conditions={shipped:"o.fulfillment_status IN ('shipped','partially_shipped','fulfilled','partially_fulfilled')",waiting:"o.financial_status='paid' AND o.fulfillment_status IN ('waiting','initialled','unfulfilled')",unpaid:"o.financial_status IN ('waiting','pending','unpaid')"};if(!Object.hasOwn(conditions,orderStatus))throw Error('INVALID_ORDER_STATUS');if(statusMatches!==null){where.push('c.id IN(SELECT value FROM json_each(?))');args.push(JSON.stringify(statusMatches));}else where.push(`EXISTS(SELECT 1 FROM orders o WHERE (o.customer_id=c.id OR o.id IN(SELECT order_id FROM order_links WHERE customer_id=c.id)) AND ${conditions[orderStatus]})`);}
  const base='FROM customers c JOIN customer_work w ON w.customer_id=c.id';
- const count=(extra='',values=[])=>query('SELECT count(*) n '+base+((where.length||extra)?' WHERE '+[...where,...(extra?[extra]:[])].join(' AND '):'')).get(...args,...values).n;
+ // Match the text once. Counts and pagination can then use customer primary keys.
+ if(q){
+  const matched=query('SELECT c.id '+base+' WHERE '+where.join(' AND ')).all(...args);
+  where.splice(0,where.length,'c.id IN (SELECT value FROM json_each(?))');
+  args.splice(0,args.length,JSON.stringify(matched.map(row=>row.id)));
+ }
+ const metadataCte=(scope?.cte||'').replace('SELECT * FROM main.messages','SELECT id,customer_id,inbox_id,direction,sent_at,category,subcategory FROM main.messages INDEXED BY idx_assignment_messages_cover').replace('SELECT o.* FROM main.outgoing o','SELECT o.id,o.customer_id,o.parent_id,o.status,o.created_at FROM main.outgoing o INDEXED BY idx_assignment_outgoing_cover');
+ const metadataQuery=sql=>db.prepare(metadataCte+sql);
+ const count=(extra='',values=[])=>metadataQuery('SELECT count(*) n '+base+((where.length||extra)?' WHERE '+[...where,...(extra?[extra]:[])].join(' AND '):'')).get(...args,...values).n;
  const counts={all:count(),unreplied:count(mine,[currentActor]),pending:count(unreadPending)};
  if(filter==='unreplied'){where.push(mine);args.push(currentActor);}if(filter==='pending')where.push(unreadPending);
  const clause=where.length?' WHERE '+where.join(' AND '):'';
  const sorting={time_desc:'last_at DESC,c.email',time_asc:'last_at ASC NULLS LAST,c.email',name_asc:"COALESCE(NULLIF(c.display_name,''),c.email) COLLATE NOCASE ASC,c.email",name_desc:"COALESCE(NULLIF(c.display_name,''),c.email) COLLATE NOCASE DESC,c.email"};const sort=params.get('sort')||'time_asc';if(!Object.hasOwn(sorting,sort))throw Error('INVALID_SORT');
  const requestedLimit=Number(params.get('limit')||40),limit=[20,40,80,100].includes(requestedLimit)?requestedLimit:40;const total=filter==='pending'?counts.pending:filter==='unreplied'?counts.unreplied:counts.all;const requestedPage=Number(params.get('page')||0),page=Math.max(0,Math.min(Math.max(0,Math.ceil(total/limit)-1),Number.isSafeInteger(requestedPage)?requestedPage:0));
- const rows=query(`SELECT c.*,w.status,w.assignee_id,w.revision,p.country,p.vip,
+ const pageIds=metadataQuery(`SELECT c.id,COALESCE((SELECT max(sent_at) FROM messages WHERE customer_id=c.id AND direction='inbound'),(SELECT max(created_at) FROM outgoing WHERE customer_id=c.id)) last_at ${base} ${clause} ORDER BY ${sorting[sort]} LIMIT ? OFFSET ?`).all(...args,limit,page*limit).map(r=>r.id);
+ const detailQuery=sql=>db.prepare((scope?.cte||'').replaceAll(' AS (',' AS NOT MATERIALIZED (')+sql);
+ const rows=detailQuery(`SELECT c.*,w.status,w.assignee_id,w.revision,p.country,p.vip,
  COALESCE((SELECT subject FROM messages WHERE customer_id=c.id ORDER BY sent_at DESC LIMIT 1),(SELECT subject FROM outgoing WHERE customer_id=c.id ORDER BY created_at DESC LIMIT 1)) subject,
  COALESCE((SELECT substr(body_text,1,240) FROM messages WHERE customer_id=c.id ORDER BY sent_at DESC LIMIT 1),(SELECT substr(body,1,240) FROM outgoing WHERE customer_id=c.id ORDER BY created_at DESC LIMIT 1)) preview,
  COALESCE((SELECT max(sent_at) FROM messages WHERE customer_id=c.id AND direction='inbound'),(SELECT max(created_at) FROM outgoing WHERE customer_id=c.id)) last_at,
  (SELECT count(*) FROM messages m WHERE m.customer_id=c.id AND direction='inbound' AND NOT EXISTS(SELECT 1 FROM message_reads r WHERE r.message_id=m.id)) unread,
  (SELECT subcategory FROM messages WHERE customer_id=c.id AND direction='inbound' ORDER BY sent_at DESC LIMIT 1) subcategory,
  CASE WHEN ${unanswered} THEN 1 ELSE 0 END unreplied
- ${base} LEFT JOIN desk_customers p ON p.customer_id=c.id ${clause} ORDER BY ${sorting[sort]} LIMIT ? OFFSET ?`).all(...args,limit,page*limit);
+ ${base} LEFT JOIN desk_customers p ON p.customer_id=c.id WHERE c.id IN(SELECT value FROM json_each(?)) ORDER BY ${sorting[sort]}`).all(JSON.stringify(pageIds));
  for(const r of rows)r.labels=query('SELECT l.* FROM labels l JOIN customer_labels cl ON cl.label_id=l.id WHERE cl.customer_id=?').all(r.id);
  return{rows,page,limit,total,counts};
 }
