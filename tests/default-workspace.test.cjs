@@ -10,7 +10,7 @@ test('orders display later fulfillment first, then payment, with newer ties firs
  ctx.detail={orders:[]};assert.equal(vm.runInContext('prioritizeOrders(detail)',ctx),'');
 });
 test('initial load renders list without opening or marking any conversation',async()=>{
- const start=source.indexOf('async function init(){'),end=source.indexOf('const replySignatures=',start);let opened=0,rendered=0;const state={};
- const ctx=vm.createContext({state,appBase:'',fetch:async()=>({json:async()=>({token:'t'})}),refreshMeta:async()=>{},api:async()=>({rows:[{id:'customer'}]}),skeleton(){},setMobile(){},renderList(){rendered++;},selectCustomer(){opened++;}});
+ const start=source.indexOf('async function init(){'),end=source.indexOf('const replySignatures=',start);let opened=0,rendered=0;const state={listSeq:0};
+ const ctx=vm.createContext({state,$:()=>({innerHTML:''}),appBase:'',fetch:async()=>({json:async()=>({token:'t'})}),refreshMeta:async()=>{},api:async()=>({rows:[{id:'customer'}]}),skeleton(){},setMobile(){},renderList(){rendered++;},selectCustomer(){opened++;}});
  vm.runInContext(source.slice(start,end),ctx);await vm.runInContext('init()',ctx);assert.equal(rendered,1);assert.equal(opened,0);assert.equal(state.id,undefined);
 });
