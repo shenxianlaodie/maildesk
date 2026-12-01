@@ -67,7 +67,41 @@ function prioritizeOrders(detail){
 function order(){return state.detail?.orders.find(o=>o.id===state.orderId)||(state.detail?.orderCandidates?.length?undefined:state.detail?.orders[0]);}
 function lastInbound(){return [...(state.detail?.messages||[])].reverse().find(m=>m.direction==='inbound');}
 function skeleton(){const demo=state.meta.demo;$('#app').innerHTML=`<div class="app-shell" data-mobile="${state.mobile}"><header class="topbar"><a class="brand" href="${appBase}/"><span class="brand-mark">${icon('message')}</span><strong>跨境客服工作台</strong><span class="pro">Pro</span></a><nav class="topnav" aria-label="工作区"><button class="active" data-action="messages">${icon('message')}客户沟通</button><button data-action="details">${icon('box')}订单信息</button><button class="secondary-nav" data-action="tracking">${icon('truck')}物流追踪</button><button class="secondary-nav" data-action="templates">${icon('book')}话术库</button><button data-action="mabang-address" data-mabang-count>待同步马帮</button><button data-action="compose" class="compose-entry">${icon('mail')}新建邮件</button><button data-action="bulk-read" aria-pressed="false">${icon('checks')}批量已读</button></nav><div class="global-search">${icon('search')}<input id="global-search" aria-label="搜索客户、订单号、物流单号、邮箱" placeholder="搜索客户 / 订单号 / 物流单号 / 邮箱…" value="${esc(state.q)}"></div><a class="config-link" href="${appBase}/config" aria-label="配置邮箱和 AI">${icon('settings')}<span>配置</span></a><span class="source-pill">${demo?'演示数据 · 不对外发送':'业务数据副本'}</span><button type="button" id="account-menu" class="user-menu" aria-label="账号与退出登录" title="账号与退出登录" style="border:0;background:transparent;cursor:pointer">${avatar(state.meta.currentUser?.name||'本机客服','agent')}<span>${esc(state.meta.currentUser?.name||'本机客服')}</span></button></header><nav class="rail" aria-label="主导航"><button class="active" data-action="messages">${icon('message')}消息</button><button data-action="details">${icon('box')}订单</button><button data-action="tracking">${icon('truck')}物流</button><button data-action="templates">${icon('book')}话术</button><button data-action="labels">${icon('tag')}标签</button><button data-action="mabang-address" data-mabang-count data-mabang-compact>马帮待办</button><button data-action="reply-stats" title="客服回复统计" aria-label="客服回复统计">${icon('stats')}统计</button><a class="bottom" href="${appBase}/config" aria-label="账号设置">${icon('settings')}设置</a></nav><nav class="mobile-nav" aria-label="移动工作区"><button data-mobile="list">会话</button><button data-mobile="thread">沟通</button><button data-mobile="details">订单 / 物流</button></nav><aside class="conversations" aria-label="客户会话"><div class="mobile-search"><input id="mobile-search" aria-label="搜索客户邮件或订单" placeholder="搜索客户、邮箱或订单号…" value="${esc(state.q)}"></div><div id="list-tabs"></div><div id="filters"></div><div id="bulk-read-controls"></div><div id="list-body" class="list-body"></div><div id="list-footer" class="list-footer"></div></aside><main class="workspace" aria-label="顾客沟通"><div class="no-data">${icon('message')}<h2>选择一位顾客开始处理</h2><p>邮件、订单和物流，在一个工作台中查看。</p></div></main><aside class="details-panel" aria-label="订单和物流详情"><div class="no-data">${icon('box')}选择顾客后查看关联订单</div></aside></div>`;
-$('#account-menu').onclick=openAccountMenu;$$('[data-action]').forEach(b=>b.onclick=run(()=>action(b.dataset.action)));$$('[data-mobile]').forEach(b=>b.onclick=()=>setMobile(b.dataset.mobile));for(const id of ['global-search','mobile-search'])$('#'+id).oninput=e=>{state.q=e.target.value;const other=$('#'+(id==='global-search'?'mobile-search':'global-search'));if(other)other.value=state.q;state.page=0;clearTimeout(searchTimer);searchTimer=setTimeout(()=>loadList(),220);};if(state.meta.lanGuest&&!state.meta.configUrl){$('.rail .bottom')?.remove();$('.config-link')?.remove();}renderFilters();}
+$('#account-menu').onclick=openAccountMenu;$$('[data-action]').forEach(b=>b.onclick=run(()=>action(b.dataset.action)));$$('[data-mobile]').forEach(b=>b.onclick=()=>setMobile(b.dataset.mobile));bindSearchInputs();if(state.meta.lanGuest&&!state.meta.configUrl){$('.rail .bottom')?.remove();$('.config-link')?.remove();}renderFilters();}
+function bindSearchInputs(){
+ function submit(){
+  clearTimeout(searchTimer);searchTimer=null;
+  void loadList();
+ }
+ function update(input,other,immediate){
+  if(input.value===state.q)return;
+  state.q=input.value;other.value=input.value;state.page=0;
+  state.listSeq++;
+  clearTimeout(searchTimer);
+  if(immediate)submit();
+  else searchTimer=setTimeout(submit,220);
+ }
+ for(const [id,otherId] of [['global-search','mobile-search'],['mobile-search','global-search']]){
+  const input=$('#'+id),other=$('#'+otherId);
+  let composing=false;
+  input.oncompositionstart=()=>{composing=true;clearTimeout(searchTimer);searchTimer=null;};
+  input.oncompositionend=()=>{
+   composing=false;
+   if(input.value!==state.q)update(input,other,true);
+   else submit();
+  };
+  input.oninput=e=>{
+   if(!composing&&!e.isComposing)update(input,other,e.inputType==='insertFromPaste'||!input.value);
+  };
+  input.onkeydown=e=>{
+   if(e.key==='Enter'&&!composing&&!e.isComposing&&e.keyCode!==229){
+    e.preventDefault();
+    if(input.value!==state.q)update(input,other,true);
+    else if(searchTimer)submit();
+   }
+  };
+ }
+}
 function openAccountMenu(){
  modal('当前账号',`<p>${esc(state.meta.currentUser?.name||'本机客服')}</p><form id="logout-form" method="post" action="${appBase}/auth/logout"><button type="submit" class="primary">退出登录</button></form>`);
  $('#logout-form').onsubmit=async e=>{
