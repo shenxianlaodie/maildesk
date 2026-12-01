@@ -13,7 +13,7 @@ test('business HTTP reads remote orders on demand; links, notes and mail stay lo
  const other=store.customer('other@example.com');await app.listen();
  try{const base='http://127.0.0.1:19489';const {token}=await(await fetch(base+'/api/bootstrap')).json();const headers={Authorization:'Bearer '+token,Origin:base,'Content-Type':'application/json'};
   async function request(path,input){const response=await fetch(base+'/api/'+path,{headers,method:input===undefined?'GET':'POST',...(input===undefined?{}:{body:JSON.stringify(input)})});return{status:response.status,body:await response.json()};}
-  const meta=await request('desk/meta');assert.equal(meta.body.orderSource,'postgresql');store.linkInboxShop(PILOT.inboxId,shopId(row.store_subdomain));
+  const meta=await request('desk/meta');assert.equal(meta.body.orderSource,'postgresql');assert.equal(reads.length,0);store.addShop({id:shopId(row.store_subdomain),domain:row.store_subdomain,name:row.store_name});store.linkInboxShop(PILOT.inboxId,shopId(row.store_subdomain));
   assert.equal((await request('orders?q=O-100')).body[0].id,'pg:123');
   const beforeSearch=reads.length;assert.equal((await request('desk/conversations?q='+encodeURIComponent(row.customer_email))).body.total,1);assert.equal(reads.length,beforeSearch);await request('desk/conversations?q=Help&scope=mail');assert.equal(reads.length,beforeSearch);
   const before=reads.length;

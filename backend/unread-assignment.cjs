@@ -51,10 +51,10 @@ function refillUnreadAssignments(store,{clock=Date.now}={}){
  const raw=store.db.prepare('SELECT value FROM app_settings WHERE key=?').get(setting);
  if(!raw||!validate(JSON.parse(raw.value)))return{enabled:false,assigned:0,members:[]};
  return store.transaction(()=>{
-  const released=require('./replied-public-pool.cjs').releaseCompletedInTransaction(store);
   const current=store.db.prepare('SELECT value FROM app_settings WHERE key=?').get(setting);
   const plan=planUnreadAssignments(store.db,current?JSON.parse(current.value):null);
   if(!plan.enabled)return{enabled:false,assigned:0,members:[]};
+  const released=require('./replied-public-pool.cjs').releaseCompletedInTransaction(store);
   const at=new Date(clock()).toISOString(),runId=randomUUID();
   const assign=store.db.prepare('UPDATE customer_work SET assignee_id=?,revision=revision+1,updated_at=? WHERE customer_id=? AND assignee_id IS ? AND revision=?');
   for(const item of plan.assignments){
