@@ -9,3 +9,13 @@ test('slow request records route category without customer IDs or query values',
 test('aborted and server error responses are recorded once',()=>{const logs=[],s=new EventEmitter();const p=createPerformance({emit:r=>logs.push(r),clock:()=>0});p.observeServer(s,'gateway');for(const status of [200,503]){const res=new EventEmitter();res.statusCode=status;s.emit('request',{method:'GET',url:'/'},res);res.emit(status===200?'close':'finish');}assert.equal(logs.length,2);assert.equal(logs[0].aborted,true);assert.equal(logs[1].status,503);p.close();});
 test('event loop delays are recorded and timer cleaned up',()=>{let now=0,callback,cleared=false;const logs=[];const p=createPerformance({emit:r=>logs.push(r),clock:()=>now,setTimer:fn=>{callback=fn;return {unref(){}};},clearTimer:()=>{cleared=true;}});p.startLoop();now=5000;callback();assert.equal(logs.length,0);now=12000;callback();assert.equal(logs[0].kind,'event_loop_delay');assert.equal(logs[0].delay_ms,2000);p.close();assert.ok(cleared);});
 test('iterated reads retain iteration and log aggregate SQLite stepping time',()=>{const db=new DatabaseSync(':memory:');let now=0;const logs=[];const p=createPerformance({emit:r=>logs.push(r),clock:()=>{now+=150;return now;}});p.observeDatabase(db);assert.deepEqual([...db.prepare('SELECT 1 AS n UNION ALL SELECT 2 AS n').iterate()].map(r=>r.n),[1,2]);for(const r of db.prepare('SELECT 3 AS n UNION ALL SELECT 4 AS n').iterate()){assert.equal(r.n,3);break;}assert.equal(logs.filter(r=>r.phase==='iterate').length,2);p.close();db.close();});
+
+
+test('iterator creation and GC stalls are recorded with thread identity and cleaned up',()=>{
+ let now=0,callback,disconnected=false;const logs=[];
+ class Observer{constructor(fn){callback=fn;}observe(){}disconnect(){disconnected=true;}}
+ const p=createPerformance({clock:()=>now,emit:r=>logs.push(r),Observer,setTimer:()=>({unref(){}}),clearTimer(){}});
+ const db={exec(){},prepare(){return{get(){},all(){},run(){},iterate(){now+=250;return [][Symbol.iterator]();}};}};
+ p.observeDatabase(db);[...db.prepare('SELECT sensitive').iterate()];assert.equal(logs[0].phase,'iterate_open');assert.equal(logs[0].ms,250);assert.equal(logs[0].thread_id,0);
+ p.startLoop();callback({getEntries:()=>[{duration:1234,detail:{kind:4}}]});assert.equal(logs[1].kind,'gc_pause');assert.equal(logs[1].ms,1234);assert(!JSON.stringify(logs).includes('sensitive'));p.close();assert(disconnected);
+});
