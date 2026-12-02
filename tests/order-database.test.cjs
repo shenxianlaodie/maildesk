@@ -22,3 +22,17 @@ test('inspection reads only connection state and order-related metadata',async()
 test('business data directory override never changes demo storage',()=>{const {dataDirectory}=require('../scripts/environment.cjs');const path=require('node:path');const old=process.env.MAILDESK_DATA_DIR;try{process.env.MAILDESK_DATA_DIR=path.resolve('persistent-business-data');assert.equal(dataDirectory(false),process.env.MAILDESK_DATA_DIR);assert.notEqual(dataDirectory(true),process.env.MAILDESK_DATA_DIR);assert.equal(path.basename(dataDirectory(true)),'.demo-data');}finally{if(old===undefined)delete process.env.MAILDESK_DATA_DIR;else process.env.MAILDESK_DATA_DIR=old;}});
 
 test('read helper rejects non-SELECT and multi-statement queries before connecting',async()=>{const f=fake(),db=createOrderDatabase(url,{PoolImpl:f.Pool});await assert.rejects(db.read('DELETE FROM orders'),/ORDER_SELECT_REQUIRED/);await assert.rejects(db.read('SELECT 1; SELECT 2'),/ORDER_SELECT_REQUIRED/);assert.equal(f.calls.length,0);await db.close();});
+test('reader using the tunnel URL attempts direct first and keeps SSH for connection failures',async()=>{
+ const previous=process.env.MAILDESK_PG_SSH_FALLBACK;
+ process.env.MAILDESK_PG_SSH_FALLBACK='1';
+ const opened=[];
+ class MockPool{
+  constructor(config){this.host=config.connectionString?new URL(config.connectionString).hostname:config.host;}
+  on(){} async end(){}
+  async connect(){opened.push(this.host);if(this.host==='104.194.95.40')throw Object.assign(Error('timeout'),{code:'ETIMEDOUT'});return{query:async()=>({rows:[{ok:true}]}),release(){}};}
+ }
+ try{
+  const db=createOrderDatabase('postgresql://reader@172.18.0.1:25432/orders?sslmode=require',{PoolImpl:MockPool});
+  try{assert.deepEqual(await db.read('SELECT 1'),[{ok:true}]);assert.deepEqual(opened,['104.194.95.40','172.18.0.1']);}finally{await db.close();}
+ }finally{if(previous===undefined)delete process.env.MAILDESK_PG_SSH_FALLBACK;else process.env.MAILDESK_PG_SSH_FALLBACK=previous;}
+});

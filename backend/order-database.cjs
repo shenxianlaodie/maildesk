@@ -16,7 +16,15 @@ function connectionOptions(connectionString){
 }
 
 function createOrderDatabase(connectionString,{PoolImpl=Pool}={}){
- const pool=new PoolImpl(connectionOptions(connectionString));
+ const options=connectionOptions(connectionString);
+ const endpoint=new URL(options.connectionString);
+ // Preserve the configured URL and change only the connection endpoint.
+ if(process.env.MAILDESK_PG_SSH_FALLBACK==='1'&&endpoint.hostname==='172.18.0.1'&&endpoint.port==='25432'){
+  endpoint.hostname='104.194.95.40';
+  endpoint.port='5432';
+  options.connectionString=endpoint.toString();
+ }
+ const pool=require('./pg-fallback.cjs').createPool(options,{PoolImpl});
  // Idle connection errors must not crash the local mail service or print credentials.
  pool.on('error',()=>{});
  async function read(text,values=[]){
