@@ -12,3 +12,22 @@ test('restricted outgoing uses actual sending mailbox rather than parent mailbox
 test('shop detail buckets and actual senders partition totals and retain staff restrictions',()=>{const {s,actor,mail,reply}=fixture();try{const a=mail('a');reply(a,actor,'s1');reply(a,'other','s2');const all=replyStats(s.db,new URLSearchParams(range));const first=all.shops.find(x=>x.id==='s1'),second=all.shops.find(x=>x.id==='s2');assert.equal(first.rows.find(x=>x.id===actor).count,1);assert.equal(first.rows.some(x=>x.id==='other'),false);assert.equal(second.rows.find(x=>x.id==='other').count,1);assert.equal(first.buckets.reduce((n,x)=>n+x.incoming,0),1);assert.equal(second.buckets.reduce((n,x)=>n+x.incoming,0),0);for(const shop of all.shops)assert.equal(shop.buckets.reduce((n,x)=>n+x.count,0),shop.count);const own=replyStats(s.db,new URLSearchParams(range),{admin:false,actorId:actor,inboxIds:['a']});assert.equal(own.shops.some(x=>x.id==='s2'),false);assert.equal(own.shops[0].rows.length,1);assert.equal(own.shops[0].rows[0].id,actor);}finally{s.close();}});
 
 test('daily hour window filters incoming and replies on each selected date with exclusive end',()=>{const {s,mail,reply}=fixture();try{for(const day of ['01','02'])for(const hour of ['00','01','11','12']){const at=`2026-11-${day}T${hour}:00:00.000Z`,m=mail(day+hour,'a',at),id=reply(m);s.db.prepare('UPDATE outgoing SET created_at=? WHERE id=?').run(at,id);}const r=replyStats(s.db,new URLSearchParams({...range,startHour:'9',endHour:'20'}));assert.equal(r.incomingTotal,4);assert.equal(r.total,4);assert.equal(r.startHour,9);assert.equal(r.endHour,20);assert.deepEqual(r.buckets.map(b=>b.bucket),['2026-11-01 09:00','2026-11-01 19:00','2026-11-02 09:00','2026-11-02 19:00']);const daily=replyStats(s.db,new URLSearchParams({...range,granularity:'day',startHour:'9',endHour:'20'}));assert.equal(daily.total,4);assert.equal(daily.buckets.length,2);for(const hours of [{startHour:'20',endHour:'9'},{startHour:'9',endHour:'9'},{startHour:'24',endHour:'24'},{startHour:'0',endHour:'25'},{startHour:'1.5',endHour:'20'}])assert.throws(()=>replyStats(s.db,new URLSearchParams({...range,...hours})),/INVALID_STATS_RANGE/);}finally{s.close();}});
+
+test('unread counts current message state by Beijing receipt date and mailbox',()=>{
+ const {s,mail,reply,actor}=fixture();
+ try{
+  const first=mail('first');
+  mail('second');
+  mail('shared','b');
+  mail('next','a','2026-11-01T16:00:00.000Z');
+  reply(first);
+  const params=new URLSearchParams({...range,granularity:'day'});
+  assert.equal(replyStats(s.db,params).buckets[0].unread,3);
+  s.db.prepare('INSERT INTO message_reads VALUES(?,?)').run(first.id,'2026-11-03T00:00:00Z');
+  const result=replyStats(s.db,params);
+  assert.deepEqual(result.buckets.map(b=>[b.incoming,b.unread]),[[3,2],[1,1]]);
+  assert.equal(result.shops.find(shop=>shop.id==='s1').buckets[0].unread,1);
+  const own=replyStats(s.db,new URLSearchParams(range),{admin:false,actorId:actor,inboxIds:['a']});
+  assert.deepEqual(own.buckets.map(b=>b.unread),[1,0,1]);
+ }finally{s.close();}
+});
