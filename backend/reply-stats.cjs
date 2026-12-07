@@ -20,8 +20,8 @@ function replyStats(db,params,options={admin:true}){
  const bindings=()=>ids==null?[]:[JSON.stringify(ids)];
  // Metadata-only aggregation: neither mail bodies nor attachments are selected. Unique inbox attribution avoids multiplying shared mail.
  const cte=`WITH inbox_shop AS (SELECT inbox_id,CASE WHEN count(*)=1 THEN min(shop_id) END shop_id FROM inbox_shops GROUP BY inbox_id), raw_events AS (
- SELECT m.inbox_id,ish.shop_id,NULL actor_id,m.sent_at at,1 incoming,0 replies FROM messages m LEFT JOIN inbox_shop ish ON ish.inbox_id=m.inbox_id WHERE m.direction='inbound' AND m.sent_at>=? AND m.sent_at<?${inboxFilter('m.inbox_id')}
- UNION ALL SELECT coalesce(r.inbox_id,m.inbox_id),coalesce(nullif(r.shop_id,''),ish.shop_id),o.actor_id,o.created_at,0,1 FROM outgoing o LEFT JOIN outgoing_routes r ON r.outgoing_id=o.id LEFT JOIN messages m ON m.id=o.parent_id LEFT JOIN inbox_shop ish ON ish.inbox_id=coalesce(r.inbox_id,m.inbox_id) WHERE o.status='accepted' AND o.created_at>=? AND o.created_at<?${restricted?' AND o.actor_id=?':''}${inboxFilter('coalesce(r.inbox_id,m.inbox_id)')}), events AS (SELECT * FROM raw_events WHERE CAST(strftime('%H',at,'+8 hours') AS INTEGER)>=${range.startHour} AND CAST(strftime('%H',at,'+8 hours') AS INTEGER)<${range.endHour}) `;
+ SELECT m.inbox_id,ish.shop_id,NULL actor_id,m.sent_at at,1 incoming,0 replies,m.id incoming_id FROM messages m LEFT JOIN inbox_shop ish ON ish.inbox_id=m.inbox_id WHERE m.direction='inbound' AND m.sent_at>=? AND m.sent_at<?${inboxFilter('m.inbox_id')}
+ UNION ALL SELECT coalesce(r.inbox_id,m.inbox_id),coalesce(nullif(r.shop_id,''),ish.shop_id),o.actor_id,o.created_at,0,1,NULL FROM outgoing o LEFT JOIN outgoing_routes r ON r.outgoing_id=o.id LEFT JOIN messages m ON m.id=o.parent_id LEFT JOIN inbox_shop ish ON ish.inbox_id=coalesce(r.inbox_id,m.inbox_id) WHERE o.status='accepted' AND o.created_at>=? AND o.created_at<?${restricted?' AND o.actor_id=?':''}${inboxFilter('coalesce(r.inbox_id,m.inbox_id)')}), events AS (SELECT * FROM raw_events WHERE CAST(strftime('%H',at,'+8 hours') AS INTEGER)>=${range.startHour} AND CAST(strftime('%H',at,'+8 hours') AS INTEGER)<${range.endHour}) `;
  const args=[range.start,range.end,...bindings(),range.start,range.end,...(restricted?[actor]:[]),...bindings()];
  const total=db.prepare(cte+'SELECT coalesce(sum(incoming),0) incoming,coalesce(sum(replies),0) count FROM events').get(...args);
  const counts=db.prepare(cte+'SELECT actor_id,sum(replies) count FROM events WHERE replies=1 GROUP BY actor_id').all(...args),byId=new Map(counts.map(r=>[r.actor_id,r.count])),codes=readSignatures(db);
@@ -31,8 +31,14 @@ function replyStats(db,params,options={admin:true}){
  const inboxes=db.prepare(cte+'SELECT e.shop_id, e.inbox_id id,coalesce(i.address, e.inbox_id) address,sum(incoming) incoming,sum(replies) count FROM events e LEFT JOIN inboxes i ON i.id=e.inbox_id GROUP BY e.shop_id,e.inbox_id').all(...args);
  for(const i of inboxes){const shop=shops.find(s=>s.id===i.shop_id);shop.inboxes.push({id:i.id,address:i.address,incoming:i.incoming,count:i.count});}
  const format=range.granularity==='hour'?'%Y-%m-%d %H:00':'%Y-%m-%d';
- const buckets=db.prepare(cte+`SELECT strftime('${format}',at,'+8 hours') bucket,sum(incoming) incoming,sum(replies) count FROM events GROUP BY bucket ORDER BY bucket`).all(...args);
- const shopBuckets=db.prepare(cte+`SELECT shop_id,strftime('${format}',at,'+8 hours') bucket,sum(incoming) incoming,sum(replies) count FROM events GROUP BY shop_id,bucket ORDER BY bucket`).all(...args);
+ const buckets=db.prepare(cte+`SELECT strftime('${format}',at,'+8 hours') bucket,sum(incoming) incoming,sum(replies) count,
+ sum(CASE WHEN incoming=1 AND NOT EXISTS (
+   SELECT 1 FROM message_reads r WHERE r.message_id=events.incoming_id
+ ) THEN 1 ELSE 0 END) unread FROM events GROUP BY bucket ORDER BY bucket`).all(...args);
+ const shopBuckets=db.prepare(cte+`SELECT shop_id,strftime('${format}',at,'+8 hours') bucket,sum(incoming) incoming,sum(replies) count,
+ sum(CASE WHEN incoming=1 AND NOT EXISTS (
+   SELECT 1 FROM message_reads r WHERE r.message_id=events.incoming_id
+ ) THEN 1 ELSE 0 END) unread FROM events GROUP BY shop_id,bucket ORDER BY bucket`).all(...args);
  const shopStaff=db.prepare(cte+'SELECT shop_id,actor_id,sum(replies) count FROM events WHERE replies=1 GROUP BY shop_id,actor_id').all(...args);
  for(const shop of shops){shop.buckets=shopBuckets.filter(b=>b.shop_id===shop.id).map(({shop_id,...bucket})=>bucket);shop.rows=shopStaff.filter(r=>r.shop_id===shop.id).map(r=>({...rows.find(s=>s.id===r.actor_id),count:r.count})).sort(sort);}
  return{...range,total:total.count,incomingTotal:total.incoming,rows,shops,buckets,visibility:restricted?'staff':'admin',actorId:restricted?actor:null};
