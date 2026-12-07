@@ -22,7 +22,32 @@
   function load(){if(!form.reportValidity())return;const query=new URLSearchParams({startDate:form.elements.startDate.value,endDate:form.elements.endDate.value,granularity:form.elements.granularity.value,startHour:form.elements.startHour.value,endHour:form.elements.endHour.value});slot.innerHTML='<p class="help">正在读取统计…</p>';loader.run(query.toString());}
   form.onsubmit=e=>{e.preventDefault();load();};form.onchange=load;
   root.onclick=e=>{const shop=e.target.closest('[data-shop]');if(shop&&!shop.disabled){shopIndex=shop.dataset.shop==='all'?null:Number(shop.dataset.shop);page=0;render();return;}const quick=e.target.closest('[data-quick]');if(quick){const range=quickRange(quick.dataset.quick);form.elements.startDate.value=range.startDate;form.elements.endDate.value=range.endDate;load();return;}const button=e.target.closest('[data-page]');if(button&&!button.disabled){page+=button.dataset.page==='next'?1:-1;render();}};
-  const dispose=()=>{loader.dispose();dialog.classList.remove('md-stats-dialog');};dialog.addEventListener('close',dispose,{once:true});load();return{dispose};
+  let startedOutside=false;
+  function onBackdrop(event){
+   if(event.target!==dialog)return false;
+   const rect=dialog.getBoundingClientRect();
+   return event.clientX<rect.left||event.clientX>=rect.right||
+          event.clientY<rect.top||event.clientY>=rect.bottom;
+  }
+  function rememberPress(event){
+   startedOutside=event.isPrimary && event.button===0 && onBackdrop(event);
+  }
+  function dismiss(event){
+   const shouldClose=startedOutside && event.detail>0 && onBackdrop(event);
+   startedOutside=false;
+   if(shouldClose)dialog.close();
+  }
+  function dispose(){
+   loader.dispose();
+   dialog.removeEventListener('pointerdown',rememberPress);
+   dialog.removeEventListener('click',dismiss);
+   dialog.classList.remove('md-stats-dialog');
+  }
+  dialog.addEventListener('pointerdown',rememberPress);
+  dialog.addEventListener('click',dismiss);
+  dialog.addEventListener('close',dispose,{once:true});
+  load();
+  return{dispose};
  }
  global.MaildeskReplyStatistics={open,quickRange,createLoader,pageRows,selectDetails};
 })(window);
