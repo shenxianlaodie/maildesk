@@ -3,7 +3,10 @@ const {randomUUID}=require('node:crypto');
 const {outgoingFiles}=require('./files.cjs');
 const {taxonomy}=require('./ai.cjs');
 const assignmentState=require('./assignment-state.cjs');
-function installDesk(db){assignmentState.install(db);require('./compose-mail.cjs').installCompose(db);require('./reply-suggestions.cjs').installReplies(db);require('./order-association.cjs').installAssociation(db);db.exec(`
+function installDesk(db){
+ db.exec(`CREATE INDEX IF NOT EXISTS idx_work_draft_history ON audit_events(entity_id,id DESC)
+          WHERE action='customer_work.update'`);
+ assignmentState.install(db);require('./compose-mail.cjs').installCompose(db);require('./reply-suggestions.cjs').installReplies(db);require('./order-association.cjs').installAssociation(db);db.exec(`
 CREATE TABLE IF NOT EXISTS desk_customers(customer_id TEXT PRIMARY KEY REFERENCES customers(id),country TEXT NOT NULL DEFAULT '',vip INTEGER NOT NULL DEFAULT 0,phone TEXT NOT NULL DEFAULT '',address TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS desk_orders(order_id TEXT PRIMARY KEY REFERENCES orders(id),product TEXT NOT NULL DEFAULT '',variant TEXT NOT NULL DEFAULT '',quantity INTEGER NOT NULL DEFAULT 1,subtotal TEXT,shipping TEXT,recipient TEXT NOT NULL DEFAULT '',phone TEXT NOT NULL DEFAULT '',address TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS desk_tracking(order_id TEXT NOT NULL REFERENCES orders(id),at TEXT NOT NULL,status TEXT NOT NULL,location TEXT NOT NULL DEFAULT '',PRIMARY KEY(order_id,at,status));
@@ -82,7 +85,7 @@ async function deskRoute({url,method,input,store,vault,pilot,demo,accountManager
  async function detail(id){const d=deskDetail(store,id);if(remoteOrders){try{d.orders=await remoteOrders.forCustomer(id);}catch(err){if(err.message!=='ORDER_DATABASE_UNAVAILABLE')throw err;d.orders=[];d.ordersError=err.message;}}d.orders.forEach(o=>require('./tracking-capture.cjs').attach(db,o));return visibleDetail(d);}
  if(path==='/api/desk/order-refresh'&&['GET','POST'].includes(method)){
   if(demo)throw Error('DEMO_EXTERNAL_DISABLED');if(!remoteOrders?.refresh)throw Error('ORDER_REFRESH_UNAVAILABLE');
-  if(method==='POST'&&input.fullIndex===true){if(scope)throw Error('LOCAL_ADMIN_REQUIRED');if(!remoteOrders.rebuildLookup)throw Error('ORDER_REFRESH_UNAVAILABLE');await remoteOrders.rebuildLookup();remoteOrders.invalidate?.();store.audit(currentActor||pilot.actor,'order.lookup_rebuild','orders',{});return{refreshed:true};}
+  if(method==='POST'&&input.fullIndex===true){if(currentRole!=='admin'||scope)throw Error('LOCAL_ADMIN_REQUIRED');if(!remoteOrders.rebuildLookup)throw Error('ORDER_REFRESH_UNAVAILABLE');await remoteOrders.rebuildLookup();remoteOrders.invalidate?.();store.audit(currentActor||pilot.actor,'order.lookup_rebuild','orders',{});return{refreshed:true};}
   const id=method==='POST'?input.customerId:url.searchParams.get('customerId');if(!db.prepare('SELECT id FROM customers WHERE id=?').get(id||''))throw Error('CUSTOMER_NOT_FOUND');
   const {refreshStatus}=require('./order-refresh-schedule.cjs');
   if(method==='POST'){

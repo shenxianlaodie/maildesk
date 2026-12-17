@@ -25,7 +25,24 @@ async function sendReply(store,config,pilot,input,makeTransport=transport){
  for(const [i,a] of attachments.entries())store.db.prepare('INSERT INTO outgoing_files VALUES(?,?,?,?)').run(input.requestId,i,a.filename,a.content);
  });if(replay)return replay;
  let client;try{client=makeTransport(config,pilot.address);const info=await client.sendMail({attachments,from:pilot.address,to,subject,text:replyBody(input.text,parent),messageId:rfc,...(parent.rfc_message_id?{inReplyTo:parent.rfc_message_id,references:[parent.rfc_message_id]}:{})});if(!info.accepted?.some(a=>String(a).toLowerCase()===to))throw Error('SMTP_REJECTED');
- store.transaction(()=>{store.db.prepare("UPDATE outgoing SET status='accepted' WHERE id=?").run(input.requestId);store.db.prepare("UPDATE customer_work SET status='done',draft='',revision=revision+1,updated_at=? WHERE customer_id=? AND (SELECT max(rowid) FROM messages WHERE customer_id=? AND direction='inbound')=?").run(new Date().toISOString(),parent.customer_id,parent.customer_id,lastInbound);store.audit(pilot.actor,'mail.send',input.requestId,{recipient:to});require('./replied-public-pool.cjs').releaseCompletedInTransaction(store,{customerId:parent.customer_id,actor:pilot.actor});if(require('./assignment-state.cjs').usesAssignmentDraft(store.db,parent.customer_id))require('./assignment-state.cjs').saveAssignmentDraft(store.db,parent.customer_id,pilot.actor,'');});
+ store.transaction(()=>{
+  const db=store.db, customerId=parent.customer_id;
+  const assignment=require('./assignment-state.cjs');
+  const personal=assignment.usesAssignmentDraft(db,customerId);
+  db.prepare("UPDATE outgoing SET status='accepted' WHERE id=?").run(input.requestId);
+  const author=!personal && !pilot.draftScope && assignment.sharedDraftAuthor(db,customerId);
+  const keepShared=personal || !!pilot.draftScope || (!!author && author!==pilot.actor);
+  const updated=db.prepare(`UPDATE customer_work SET status='done',
+    draft=CASE WHEN ? THEN draft ELSE '' END,revision=revision+1,updated_at=?
+    WHERE customer_id=? AND (SELECT max(rowid) FROM messages WHERE customer_id=? AND direction='inbound')=?`)
+    .run(Number(keepShared),new Date().toISOString(),customerId,customerId,lastInbound);
+  if(updated.changes && !personal && pilot.draftScope)pilot.draftScope.saveDraft(customerId,'');
+  store.audit(pilot.actor,'mail.send',input.requestId,{recipient:to});
+  require('./replied-public-pool.cjs').releaseCompletedInTransaction(store,{customerId,actor:pilot.actor});
+  if(updated.changes && assignment.usesAssignmentDraft(db,customerId)){
+   assignment.saveAssignmentDraft(db,customerId,pilot.actor,'');
+  }
+ });
  return{status:'accepted'};
  }catch(err){const definite=err.code==='EAUTH'||err.code==='EENVELOPE'||err.message==='SMTP_REJECTED'||(err.responseCode>=400&&err.responseCode<600);const status=definite?'failed':'unknown';store.db.prepare('UPDATE outgoing SET status=? WHERE id=?').run(status,input.requestId);const failure=require('./send-failure.cjs').record(store.db,input.requestId,err,config,{...input,subject:parent.subject,originalBody:parent.body_text},to);return{status,failure};}finally{client?.close();}
 }
